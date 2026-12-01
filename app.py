@@ -117,7 +117,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             value INTEGER NOT NULL
         );
 
-        -- Confirmed rent, stored as half-open interval [first_block, last_block]
+        -- Confirmed rent, stored as a closed interval [first_block, last_block]
         -- with a fixed per-block price.  One row per contiguous segment, so the
         -- row count tracks events, not the block span.
         CREATE TABLE IF NOT EXISTS rent_segments (
@@ -305,20 +305,56 @@ def unclaimed_segments(conn, holder: str):
 # Confirmation and rent materialisation
 # --------------------------------------------------------------------------
 
-def _emit(conn, holder, active, start, stop, lease):
-    """Store rent for the interval [start, stop] if it earns rent."""
+def _covered_ranges(conn, start: int, last: int) -> list:
+    """Gaps in ``[start, last]`` not already covered by a rent segment.
+
+    Existing segments are authoritative: a confirmation only fills what the
+    ledger does not already cover and never rewrites settled blocks.
+    """
+    rows = conn.execute(
+        "SELECT first_block, last_block FROM rent_segments"
+        " WHERE last_block >= ? AND first_block <= ? ORDER BY first_block",
+        (start, last),
+    ).fetchall()
+    gaps = []
+    cursor = start
+    for r in rows:
+        a = max(r["first_block"], start)
+        b = min(r["last_block"], last)
+        if a > cursor:
+            gaps.append((cursor, a - 1))
+        cursor = max(cursor, b + 1)
+    if cursor <= last:
+        gaps.append((cursor, last))
+    return gaps
+
+
+def _emit(conn, holder, active, start, stop, lease) -> int:
+    """Store rent for the uncovered parts of ``[start, stop]``.
+
+    Emits one segment per gap, never a duplicate or overlapping row, so
+    re-settling an already settled block is a no-op instead of a double
+    payment.  A plain INSERT (no ``OR IGNORE``) is used for each gap: the
+    unique-key conflict is impossible by construction, and any unexpected
+    constraint failure aborts the whole confirmation.
+    """
     if holder is None or not active:
-        return
+        return 0
     end = lease_end_block(lease)
-    if start > end or start > stop:
-        return
+    first = max(start, lease["start_block"])
     last = min(stop, end)
-    conn.execute(
-        "INSERT OR IGNORE INTO rent_segments"
-        "(holder, first_block, last_block, per_block, lease_id)"
-        " VALUES (?, ?, ?, ?, ?)",
-        (holder, start, last, lease["rent_per_block"], lease["id"]),
-    )
+    if first > last:
+        return 0
+    created = 0
+    for a, b in _covered_ranges(conn, first, last):
+        conn.execute(
+            "INSERT INTO rent_segments"
+            "(holder, first_block, last_block, per_block, lease_id)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (holder, a, b, lease["rent_per_block"], lease["id"]),
+        )
+        created += 1
+    return created
 
 
 def _materialise(conn, from_block: int, to_block: int) -> int:
@@ -329,6 +365,11 @@ def _materialise(conn, from_block: int, to_block: int) -> int:
     rows, not by the block span.  Pending events are included on purpose: a
     change registered before confirmation within the range counts for the
     rent settled by this confirmation.
+
+    Events are re-read *inside* the confirmation transaction, so a change that
+    lands concurrently either lands before this snapshot (and is settled here,
+    which then freezes/rejects it) or after the confirmation commits (and is
+    rejected by the intake check against the new confirmed height).
     """
     if to_block < from_block:
         return 0
@@ -353,32 +394,44 @@ def _materialise(conn, from_block: int, to_block: int) -> int:
     i = 0
     while i < len(window):
         block = window[i]["block_no"]
-        before = conn.total_changes
-        _emit(conn, holder, active, cursor, block - 1, lease)
-        created += conn.total_changes - before
+        created += _emit(conn, holder, active, cursor, block - 1, lease)
         while i < len(window) and window[i]["block_no"] == block:
             holder, active = apply_event(holder, active, window[i])
             i += 1
         cursor = block
-    before = conn.total_changes
-    _emit(conn, holder, active, cursor, to_block, lease)
-    created += conn.total_changes - before
+    created += _emit(conn, holder, active, cursor, to_block, lease)
     return created
 
 
 def advance_confirmation(conn, new_height: int) -> dict:
-    old = confirmed_height(conn)
-    if not isinstance(new_height, int):
+    """Advance the confirmed height, settling rent/refund atomically.
+
+    The stored confirmed height is authoritative (never a caller-supplied
+    value): a lower height is rejected (the height only moves forward),
+    the same height is a no-op that reuses the existing ledger, and a higher
+    height settles only the new ``(old, new]`` interval.  Confirmed height,
+    rent segments, refunds and event states all commit in one transaction; any
+    failure rolls the whole confirmation back.
+    """
+    if isinstance(new_height, bool) or not isinstance(new_height, int):
         raise ValueError("height must be an integer")
-    if new_height < old:
-        raise ValueError(
-            f"confirmed height cannot decrease ({old} -> {new_height})"
-        )
-    if new_height == old:
-        return {"confirmed_height": old, "segments_created": 0,
-                "events_confirmed": 0, "refunds_created": 0}
 
     with tx(conn):
+        # Re-read inside the write transaction: another confirmation may have
+        # committed between the caller's checks and this lock.
+        old = confirmed_height(conn)
+        if new_height < old:
+            raise ValueError(
+                f"confirmed height cannot decrease ({old} -> {new_height})"
+            )
+        if new_height == old:
+            # Same-height re-send: the existing ledger is the truth; do not
+            # recreate or alter any segment.
+            return {"confirmed_height": old, "previous_height": old,
+                    "segments_created": 0, "events_confirmed": 0,
+                    "refunds_created": 0,
+                    "first_block": None, "last_block": None}
+
         events_confirmed = conn.execute(
             "SELECT COUNT(*) AS n FROM events"
             " WHERE state = 'pending' AND block_no <= ?",
@@ -416,9 +469,12 @@ def advance_confirmation(conn, new_height: int) -> dict:
 
     return {
         "confirmed_height": new_height,
+        "previous_height": old,
         "segments_created": created,
         "events_confirmed": events_confirmed,
         "refunds_created": refunds_created,
+        "first_block": old + 1,
+        "last_block": new_height,
     }
 
 
@@ -434,7 +490,14 @@ def _next_seq(conn) -> int:
 
 
 def _intake_checks(conn, block_no: int) -> None:
-    if not isinstance(block_no, int):
+    """Validate a new change against the *accounted* confirmed height.
+
+    Must run inside the write transaction so it observes the same snapshot the
+    insert commits with.  A change targeting a block at or below the confirmed
+    height is rejected: confirmation has already settled (and frozen) it, so
+    accepting it afterwards would split the rent between two ledgers.
+    """
+    if isinstance(block_no, bool) or not isinstance(block_no, int):
         raise ValueError("block must be an integer")
     if block_no < LEASE_START:
         raise ValueError(f"block must be >= {LEASE_START}")
@@ -453,11 +516,11 @@ def _intake_checks(conn, block_no: int) -> None:
 
 
 def record_transfer(conn, block_no: int, new_holder: str) -> None:
-    _intake_checks(conn, block_no)
     new_holder = (new_holder or "").strip()
     if not new_holder:
         raise ValueError("new_holder required")
     with tx(conn):
+        _intake_checks(conn, block_no)
         conn.execute(
             "INSERT INTO events(block_no, kind, new_holder, tenant, state,"
             " created_seq) VALUES (?, 'transfer', ?, NULL, ?, ?)",
@@ -466,21 +529,22 @@ def record_transfer(conn, block_no: int, new_holder: str) -> None:
 
 
 def record_terminate(conn, block_no: int, tenant: str) -> dict:
-    _intake_checks(conn, block_no)
-    lease = _lease(conn)
-    if (tenant or "").strip() != lease["tenant"]:
-        raise ValueError("only the lease tenant may terminate the lease")
-    if block_no > lease_end_block(lease):
-        raise ValueError("lease has already expired at that block")
-    if conn.execute(
-        "SELECT COUNT(*) AS n FROM events WHERE kind = 'terminate'"
-    ).fetchone()["n"]:
-        raise ValueError("lease already terminated")
+    tenant = (tenant or "").strip()
     with tx(conn):
+        _intake_checks(conn, block_no)
+        lease = _lease(conn)
+        if tenant != lease["tenant"]:
+            raise ValueError("only the lease tenant may terminate the lease")
+        if block_no > lease_end_block(lease):
+            raise ValueError("lease has already expired at that block")
+        if conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE kind = 'terminate'"
+        ).fetchone()["n"]:
+            raise ValueError("lease already terminated")
         conn.execute(
             "INSERT INTO events(block_no, kind, new_holder, tenant, state,"
             " created_seq) VALUES (?, 'terminate', NULL, ?, ?, ?)",
-            (block_no, tenant.strip(), PENDING, _next_seq(conn)),
+            (block_no, tenant, PENDING, _next_seq(conn)),
         )
     remaining = max(0, lease_end_block(lease) - block_no + 1)
     return {
@@ -522,8 +586,11 @@ def claim(conn, holder: str, segment_ids=None) -> dict:
     holder = (holder or "").strip()
     if not holder:
         raise ValueError("holder required")
-    conf = confirmed_height(conn)
     with tx(conn):
+        # Confirm height and segment rows are read in the same transaction:
+        # a segment is only visible once its confirmation (which commits both
+        # the height and the segment) has landed.
+        conf = confirmed_height(conn)
         rows = conn.execute(
             "SELECT * FROM rent_segments WHERE holder = ? AND claimed = 0"
             " AND last_block <= ? ORDER BY first_block",
@@ -645,7 +712,7 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.get("/")
     def index():
-        st = dashboard()
+        st = dashboard(message=request.args.get("message"))
         if "block" in request.args:
             raw = request.args.get("block", "").strip()
             try:
@@ -680,10 +747,19 @@ def create_app(db_path: str | None = None) -> Flask:
         conn = db()
         try:
             h = int(request.form.get("height", ""))
-            advance_confirmation(conn, h)
+            res = advance_confirmation(conn, h)
         except ValueError as e:
             return render_template("index.html", **{**dashboard(), "error": str(e)}), 400
-        return flash_redirect("index")
+        if res["segments_created"] == 0 and res["events_confirmed"] == 0:
+            msg = (f"确认高度 {res['confirmed_height']} 已入账：无新增区间，"
+                   "沿用原账")
+        else:
+            msg = (f"确认 {res['previous_height']} → {res['last_block']}："
+                   f"新增 {res['segments_created']} 个租金区间，"
+                   f"入账 {res['events_confirmed']} 条登记"
+                   + (f"，退款 {res['refunds_created']} 笔"
+                      if res["refunds_created"] else ""))
+        return flash_redirect("index", message=msg)
 
     @app.get("/rent")
     def rent_page():
